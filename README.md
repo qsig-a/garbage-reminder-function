@@ -44,6 +44,7 @@ flowchart TD
 - 🔑 **Standardized Authentication**: Leverages standard Google Application Default Credentials (ADC), integrating transparently with GCP's metadata service in production and secure local credential files during development.
 - 🚀 **CI/CD Automation**: Deploys securely from GitHub to GCP via GitHub Actions using strict, pinned commit SHAs to prevent supply chain vulnerabilities.
 - ⚙️ **Local Testing Experience**: Supports seamless local development using Python's `functions-framework` and `.env`/`units.json` fallback mechanics.
+- 📬 **Delivery Confirmation & Retries**: After sending, the function polls SignalWire for each message's delivery status for about 90 seconds. Messages that come back `failed` or `undelivered` are resent, up to 3 attempts in total, unless the error code is a permanent one (invalid number, landline, opted out, blocked, or carrier-filtered). Messages still in flight when polling ends are left alone. The function returns a per-recipient summary, with phone numbers masked.
 - 🇨🇦 **Holiday-Aware Reminders**: Pulls Canadian statutory holidays from [canada-holidays.ca](https://canada-holidays.ca/api). When a holiday falls in the same Mon–Sun week as the pickup, appends a delay notice to the SMS. Garbage is only delayed by Dec 25 / Jan 1; recycling and green bin are delayed by any holiday in the pickup week.
 
 ---
@@ -306,3 +307,5 @@ To trigger the Cloud Function automatically every day (e.g. at 5:00 PM Eastern),
 8. **Audience**: Paste the exact same URL from step 4. (This is strictly required for 2nd Gen functions).
 
 This secures the endpoint, preventing unauthenticated external users from triggering text alerts manually!
+
+> **Note:** a run can take up to about 2.5 minutes while it waits for delivery receipts. Keep the job's **Attempt deadline** at 180s or more, and set **Max retry attempts** to `0`. If Scheduler retries a run that only timed out, everyone receives the reminder twice.
