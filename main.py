@@ -86,18 +86,23 @@ def load_unit_list():
     print("Warning: No unit list configured. No notifications will be sent.")
     return {}
 
-def get_tomorrow_time_range():
-    """Returns the ISO formatted start and end times for tomorrow in US/Eastern timezone."""
-    eastern = pytz.timezone('US/Eastern')
-    now_utc = datetime.datetime.now(pytz.utc)
-    now_eastern = now_utc.astimezone(eastern)
-    today = now_eastern.date()
-    tomorrow = today + datetime.timedelta(days=1)
-    
-    # Tomorrow morning 6:00 AM Eastern to end of day tomorrow
-    start_of_tomorrow = datetime.datetime.combine(tomorrow, datetime.time(hour=6)).isoformat() + 'Z'
-    end_of_tomorrow = datetime.datetime.combine(tomorrow, datetime.time.max).isoformat() + 'Z'
-    return start_of_tomorrow, end_of_tomorrow
+EASTERN = pytz.timezone('US/Eastern')
+
+def get_tomorrow_date():
+    """Returns tomorrow's date in US/Eastern."""
+    return datetime.datetime.now(pytz.utc).astimezone(EASTERN).date() + datetime.timedelta(days=1)
+
+def get_tomorrow_time_range(tomorrow=None):
+    """Returns RFC3339 start/end times covering tomorrow (6:00 AM to end of day, US/Eastern).
+
+    The times carry the real Eastern UTC offset; previously they were naive Eastern
+    times with a 'Z' suffix, which shifted the window by 4-5 hours.
+    """
+    if tomorrow is None:
+        tomorrow = get_tomorrow_date()
+    start = EASTERN.localize(datetime.datetime.combine(tomorrow, datetime.time(hour=6)))
+    end = EASTERN.localize(datetime.datetime.combine(tomorrow, datetime.time.max))
+    return start.isoformat(), end.isoformat()
 
 def get_events_for_tomorrow(service, start, end):
     """Fetches events from the configured Google Calendar for the tomorrow time range."""
@@ -204,29 +209,111 @@ def is_pickup_delayed(garbage_type, week_holidays):
         return False
     return True
 
-def send_message(body, phone_number):
-    """Sends an SMS message using SignalWire REST API."""
-    project_id = os.environ.get("SIGNALWIRE_PROJECT_ID")
-    token = os.environ.get("SIGNALWIRE_TOKEN")
-    space_url = os.environ.get("SIGNALWIRE_SPACE_URL")
-    from_number = os.environ.get("SIGNALWIRE_FROM_NUMBER")
-    
-    if not all([project_id, token, space_url, from_number]):
-        missing = [k for k, v in {
-            "SIGNALWIRE_PROJECT_ID": project_id,
-            "SIGNALWIRE_TOKEN": token,
-            "SIGNALWIRE_SPACE_URL": space_url,
-            "SIGNALWIRE_FROM_NUMBER": from_number
-        }.items() if not v]
+# Delivery tracking: after sending, poll each message's status and resend failures.
+MAX_SEND_ATTEMPTS = 3            # initial send + 2 retries
+STATUS_POLL_INTERVAL_SEC = 15
+STATUS_MAX_POLLS = 6             # ~90s total budget for delivery receipts
+FAILED_STATUSES = {"failed", "undelivered"}
+# Codes where resending won't help (invalid/landline/opted-out/blocked/filtered numbers).
+# SignalWire doesn't document its codes; these follow the Twilio-compatible convention.
+# Anything else (including 20001 "Unknown error") is treated as retryable.
+PERMANENT_ERROR_CODES = {"21211", "21610", "21614", "30004", "30005", "30006", "30007"}
+
+def get_signalwire_client():
+    """Builds a SignalWire REST client from environment configuration."""
+    config = {
+        "SIGNALWIRE_PROJECT_ID": os.environ.get("SIGNALWIRE_PROJECT_ID"),
+        "SIGNALWIRE_TOKEN": os.environ.get("SIGNALWIRE_TOKEN"),
+        "SIGNALWIRE_SPACE_URL": os.environ.get("SIGNALWIRE_SPACE_URL"),
+        "SIGNALWIRE_FROM_NUMBER": os.environ.get("SIGNALWIRE_FROM_NUMBER"),
+    }
+    missing = [k for k, v in config.items() if not v]
+    if missing:
         raise ValueError(f"Missing required SignalWire configuration environment variables: {', '.join(missing)}")
-        
-    client = signalwire_client(project_id, token, signalwire_space_url=space_url)
+    return signalwire_client(config["SIGNALWIRE_PROJECT_ID"], config["SIGNALWIRE_TOKEN"],
+                             signalwire_space_url=config["SIGNALWIRE_SPACE_URL"])
+
+def send_message(client, body, phone_number):
+    """Sends an SMS message using SignalWire REST API and returns its SID."""
     message = client.messages.create(
-        from_=from_number,
+        from_=os.environ.get("SIGNALWIRE_FROM_NUMBER"),
         to=phone_number,
         body=body
     )
     return message.sid
+
+def mask_number(phone_number):
+    """Hides all but the last 4 digits of a phone number for logs and responses."""
+    return f"***{phone_number[-4:]}" if len(phone_number) > 4 else "***"
+
+def _attempt_send(client, delivery):
+    """Sends (or resends) one delivery, updating its tracking state in place."""
+    delivery["attempts"] += 1
+    delivery["error_code"] = None
+    try:
+        delivery["sid"] = send_message(client, delivery["body"], delivery["to"])
+        delivery["status"] = "queued"
+    except Exception as e:
+        delivery["sid"] = None
+        delivery["status"] = "send_error"
+        print(f"Send attempt {delivery['attempts']} to {mask_number(delivery['to'])} raised: {e}")
+
+def _is_done(delivery):
+    return delivery["gave_up"] or delivery["status"] == "delivered"
+
+def deliver_with_retries(client, outgoing, sleep=time.sleep):
+    """Sends each (phone_number, body) pair and confirms delivery via message status.
+
+    Polls SignalWire every STATUS_POLL_INTERVAL_SEC. Messages that end up
+    failed/undelivered (or whose send call raised) are resent unless the error
+    code is permanent, up to MAX_SEND_ATTEMPTS in total. Messages still in flight
+    (queued/sent) when the polling budget runs out are left alone, since no
+    receipt yet is not the same as a failure.
+    """
+    deliveries = [
+        {"to": to, "body": body, "attempts": 0, "sid": None,
+         "status": None, "error_code": None, "gave_up": False}
+        for to, body in outgoing
+    ]
+    for d in deliveries:
+        _attempt_send(client, d)
+
+    for _ in range(STATUS_MAX_POLLS):
+        if all(_is_done(d) for d in deliveries):
+            break
+        sleep(STATUS_POLL_INTERVAL_SEC)
+        for d in deliveries:
+            if _is_done(d):
+                continue
+            if d["status"] != "send_error":
+                try:
+                    msg = client.messages(d["sid"]).fetch()
+                except Exception as e:
+                    print(f"Status check for {d['sid']} failed: {e}")
+                    continue
+                d["status"] = msg.status
+                d["error_code"] = str(msg.error_code) if msg.error_code is not None else None
+                if d["status"] not in FAILED_STATUSES:
+                    continue
+                print(f"Message {d['sid']} to {mask_number(d['to'])} {d['status']} "
+                      f"(error {d['error_code']}: {msg.error_message})")
+            if d["error_code"] in PERMANENT_ERROR_CODES or d["attempts"] >= MAX_SEND_ATTEMPTS:
+                print(f"Giving up on {mask_number(d['to'])} after {d['attempts']} attempt(s).")
+                d["gave_up"] = True
+                continue
+            _attempt_send(client, d)
+
+    return [
+        {
+            "to": mask_number(d["to"]),
+            "status": d["status"],
+            "gave_up": d["gave_up"],
+            "attempts": d["attempts"],
+            "error_code": d["error_code"],
+            "sid": d["sid"],
+        }
+        for d in deliveries
+    ]
 
 @functions_framework.http
 def main(request):
@@ -241,7 +328,8 @@ def main(request):
     except Exception as e:
         return f"Authentication Error: {e}", 500
         
-    start, end = get_tomorrow_time_range()
+    tomorrow = get_tomorrow_date()
+    start, end = get_tomorrow_time_range(tomorrow)
     events = get_events_for_tomorrow(service, start, end)
 
     if not events:
@@ -259,9 +347,6 @@ def main(request):
         return "No garbage pickup events found for tomorrow."
 
     province = os.environ.get("HOLIDAYS_PROVINCE", "ON")
-    eastern = pytz.timezone("US/Eastern")
-    tomorrow = (datetime.datetime.now(pytz.utc).astimezone(eastern).date()
-                + datetime.timedelta(days=1))
     week_start, week_end = get_pickup_week_range(tomorrow)
     holidays = []
     for y in {week_start.year, week_end.year}:
@@ -269,7 +354,7 @@ def main(request):
     week_holidays = holidays_in_week(holidays, week_start, week_end)
 
     unit_list = load_unit_list()
-    message_sids = []
+    outgoing = []
     missing_units = []
 
     for unit_number, garbage_type in pickups:
@@ -283,14 +368,25 @@ def main(request):
             missing_units.append(unit_number)
             continue
 
-        for number in phone_numbers:
-            try:
-                sid = send_message(message, number)
-                message_sids.append(sid)
-            except Exception as e:
-                print(f"Failed to send SMS to {number}: {e}")
+        outgoing.extend((number, message) for number in phone_numbers)
 
-    if missing_units and not message_sids:
+    if not outgoing:
         return f"No phone numbers configured for unit: {', '.join(missing_units)}"
 
-    return {"status": "success", "message_sids": message_sids}
+    try:
+        client = get_signalwire_client()
+    except ValueError as e:
+        return f"Configuration Error: {e}", 500
+
+    results = deliver_with_retries(client, outgoing)
+    for r in results:
+        print(f"Delivery result: {json.dumps(r)}")
+
+    return {
+        "status": "success",
+        "delivered": sum(1 for r in results if r["status"] == "delivered"),
+        "failed": sum(1 for r in results if r["gave_up"]),
+        "pending": sum(1 for r in results if r["status"] != "delivered" and not r["gave_up"]),
+        "missing_units": missing_units,
+        "results": results,
+    }

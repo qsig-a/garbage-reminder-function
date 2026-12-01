@@ -62,6 +62,9 @@ jobs:
           name: 'garbage-reminder-function'
           runtime: 'python312'
           entry_point: 'main'
+          # Delivery-receipt polling and retries can take ~90s on top of the
+          # calendar/holiday lookups, so raise the 60s default.
+          service_timeout: '300s'
           region: ${{ vars.GCP_REGION || 'us-east1' }}
           # 2nd generation is the modern Google Cloud recommended standard
           # Customize 'gen2' or 'gen1' as per preference in GCF
